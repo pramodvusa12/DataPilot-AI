@@ -1,0 +1,7 @@
+account_id,segment,region,tenure_months,monthly_spend,churned
+ACC-201,Enterprise,North America,34,4200.0,No
+ACC-202,Mid-Market,EMEA,14,1450.0,Yes
+ACC-203,Enterprise,APAC,28,3800.0,No
+ACC-204,SMB,North America,6,490.0,Yes
+ACC-205,Mid-Market,North America,22,1950.0,No
+ACC-206,Enterprise,EMEA,41,5100.0,No

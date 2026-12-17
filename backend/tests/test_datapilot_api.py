@@ -1,0 +1,186 @@
+import io
+import os
+from pathlib import Path
+
+import openpyxl
+import pytest
+from fastapi.testclient import TestClient
+
+# Use an isolated SQLite database for automated pytest runs so tests never touch production MySQL records
+TEST_DB_PATH = Path(__file__).resolve().parent / "test_datapilot.db"
+os.environ["DATABASE_URL"] = f"sqlite:///{TEST_DB_PATH.as_posix()}"
+
+from app.database import Base, engine, SessionLocal  # noqa: E402
+from app.main import app  # noqa: E402
+from app.services.seed_service import ensure_default_workspace_and_samples  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def client():
+    if TEST_DB_PATH.exists():
+        TEST_DB_PATH.unlink()
+    Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    try:
+        ensure_default_workspace_and_samples(db)
+    finally:
+        db.close()
+
+    with TestClient(app) as c:
+        yield c
+
+    engine.dispose()
+    if TEST_DB_PATH.exists():
+        TEST_DB_PATH.unlink()
+
+
+def test_health_and_workspaces_no_auth(client):
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    assert r.json()["database_connected"] is True
+
+    ws = client.get("/api/workspaces")
+    assert ws.status_code == 200
+    assert any(w["name"] == "DataPilot Workspace" for w in ws.json())
+
+
+def test_upload_csv_and_xlsx_preview_and_cleaning(client):
+    csv_bytes = (
+        b"Order ID,Product Name,Region,Revenue\n"
+        b"101,Cloud Suite,NA-EAST,$4800\n"
+        b"101,Cloud Suite,NA-EAST,$4800\n"
+        b"102,AI Copilot,,$1200\n"
+        b"103,Sync Tool,EMEA,$2400\n"
+    )
+    up = client.post(
+        "/api/datasets/upload",
+        data={"workspace_id": "1"},
+        files={"file": ("sales_test.csv", csv_bytes, "text/csv")},
+    )
+    assert up.status_code == 200
+    ds = up.json()
+    assert ds["row_count"] == 4
+    assert ds["duplicate_count"] == 1
+    assert ds["missing_count"] == 1
+
+    prev = client.get(f"/api/datasets/{ds['id']}/preview")
+    assert prev.status_code == 200
+    assert len(prev.json()["rows"]) == 4
+
+    # Test XLSX upload
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["product", "revenue"])
+    ws.append(["Widget A", 1500])
+    ws.append(["Widget B", 2900])
+    xlsx_buf = io.BytesIO()
+    wb.save(xlsx_buf)
+    xlsx_buf.seek(0)
+    up_xlsx = client.post(
+        "/api/datasets/upload",
+        data={"workspace_id": "1"},
+        files={
+            "file": (
+                "xlsx_test.xlsx",
+                xlsx_buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert up_xlsx.status_code == 200
+    assert up_xlsx.json()["file_format"] == "xlsx"
+
+    # Test Data Cleaner Agent
+    inspect_res = client.get(f"/api/cleaning/inspect/{ds['id']}")
+    assert inspect_res.status_code == 200
+    assert inspect_res.json()["duplicate_count"] == 1
+
+    clean_res = client.post(
+        "/api/cleaning/apply",
+        json={"dataset_id": ds["id"], "operation": "auto_clean", "fill_strategy": "auto"},
+    )
+    assert clean_res.status_code == 200, clean_res.text
+    cleaned_ds = clean_res.json()["cleaned_dataset"]
+    assert cleaned_ds["version_number"] == 2
+    assert clean_res.json()["after_rows"] == 3
+
+
+def test_query_writer_readonly_and_injection_protection(client):
+    ds_list = client.get("/api/datasets?workspace_id=1").json()
+    ds_id = ds_list[0]["id"]
+
+    gen = client.post(
+        "/api/sql/generate",
+        json={"workspace_id": 1, "dataset_id": ds_id, "prompt": "Show the top 10 products by revenue"},
+    )
+    assert gen.status_code == 200
+    sql = gen.json()["sql"]
+    assert "SELECT" in sql.upper()
+
+    exe = client.post(
+        "/api/sql/execute",
+        json={"workspace_id": 1, "dataset_id": ds_id, "sql": sql, "natural_language_prompt": "Top products"},
+    )
+    assert exe.status_code == 200
+    assert exe.json()["row_count"] >= 1
+
+    # Block destructive SQL
+    for bad_sql in [
+        "DROP TABLE dataset;",
+        "DELETE FROM dataset;",
+        "SELECT * FROM dataset; DROP TABLE dataset;",
+        "PRAGMA table_info(dataset);",
+    ]:
+        blocked = client.post(
+            "/api/sql/execute",
+            json={"workspace_id": 1, "dataset_id": ds_id, "sql": bad_sql},
+        )
+        assert blocked.status_code in (400, 403)
+
+
+def test_visualization_report_and_orchestrator(client):
+    ds_list = client.get("/api/datasets?workspace_id=1").json()
+    ds_id = ds_list[0]["id"]
+
+    viz = client.post(
+        "/api/visualizations/generate",
+        json={"workspace_id": 1, "dataset_id": ds_id, "chart_type": "auto"},
+    )
+    assert viz.status_code == 200
+    assert len(viz.json()["primary_chart"]["data"]) > 0
+
+    rep = client.post(
+        "/api/reports/generate",
+        json={"workspace_id": 1, "dataset_id": ds_id, "title": "Pytest Executive Brief"},
+    )
+    assert rep.status_code == 200
+    rep_id = rep.json()["id"]
+
+    pdf = client.get(f"/api/reports/{rep_id}/download/pdf")
+    assert pdf.status_code == 200
+    assert pdf.content[:4] == b"%PDF"
+
+    csv_dl = client.get(f"/api/reports/{rep_id}/download/csv")
+    assert csv_dl.status_code == 200
+    assert b"Executive Summary" in csv_dl.content
+
+    orch = client.post(
+        "/api/analysis/run",
+        json={
+            "workspace_id": 1,
+            "dataset_id": ds_id,
+            "prompt": "Analyze my sales data and generate a business report",
+        },
+    )
+    assert orch.status_code == 200
+    body = orch.json()
+    assert len(body["agent_tasks"]) == 5
+    assert body["result"]["report_id"] is not None
+
+    mon = client.get("/api/agents/monitoring?workspace_id=1")
+    assert mon.status_code == 200
+    assert mon.json()["summary"]["passed"] >= 5
+
+    ov = client.get("/api/workspace/overview?workspace_id=1")
+    assert ov.status_code == 200
+    assert ov.json()["kpis"]["total_datasets"] >= 2

@@ -1,0 +1,46 @@
+"""Idempotent database migration & schema verification script."""
+import logging
+from sqlalchemy import inspect, text
+
+from app.database import engine, init_db
+
+logger = logging.getLogger("datapilot.migrations")
+
+
+def run_migrations() -> bool:
+    ok = init_db()
+    if not ok:
+        return False
+
+    inspector = inspect(engine)
+    existing_tables = set(inspector.get_table_names())
+    required_tables = {
+        "workspaces",
+        "datasets",
+        "dataset_columns",
+        "analysis_sessions",
+        "agent_tasks",
+        "agent_logs",
+        "query_history",
+        "reports",
+        "dashboard_configurations",
+    }
+    missing = required_tables - existing_tables
+    if missing:
+        logger.error("Missing tables after migration: %s", missing)
+        return False
+
+    # Example additive safe column check (non-destructive)
+    ds_cols = {c["name"] for c in inspector.get_columns("datasets")}
+    if "is_demo" not in ds_cols:
+        with engine.connect() as conn:
+            conn.execute(text("ALTER TABLE datasets ADD COLUMN is_demo BOOLEAN NOT NULL DEFAULT FALSE"))
+            conn.commit()
+
+    return True
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    success = run_migrations()
+    print("Migrations succeeded:" if success else "Migrations failed.")
