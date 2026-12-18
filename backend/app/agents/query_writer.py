@@ -135,7 +135,7 @@ class QueryWriterAgent:
         return re.sub(r"[^a-zA-Z0-9_]", "_", col).lower()
 
     def generate_sql(self, dataset: Dataset, prompt: str) -> Dict[str, Any]:
-        df = load_dataframe(dataset.file_path)
+        df = load_dataframe(dataset)
         table_name = sanitize_table_name(dataset.name)
         schema_desc = "\n".join([f"- {col} ({str(df[col].dtype)})" for col in df.columns])
 
@@ -176,7 +176,7 @@ class QueryWriterAgent:
     def execute_sql(self, dataset: Dataset, sql: str, row_limit: int = 500) -> Dict[str, Any]:
         start = time.perf_counter()
         validated_sql = self.validate_read_only_sql(sql)
-        df = load_dataframe(dataset.file_path)
+        df = load_dataframe(dataset)
         table_name = sanitize_table_name(dataset.name)
 
         # Execute in an isolated in-memory SQLite instance

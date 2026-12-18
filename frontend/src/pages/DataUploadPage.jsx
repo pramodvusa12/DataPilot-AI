@@ -44,7 +44,15 @@ export default function DataUploadPage() {
       const prevRes = await api.get(`/datasets/${ds.id}/preview`, { params: { limit: 15 } });
       setPreview(prevRes.data);
     } catch (err) {
-      setError(getApiErrorMessage(err, 'Failed to load dataset preview.'));
+      setPreview(null);
+      const status = err?.response?.status;
+      if (status === 404) {
+        setError(
+          `Dataset "${ds.name}" metadata exists in the database, but its physical file is missing from storage. Please re-upload the file below.`
+        );
+      } else {
+        setError(getApiErrorMessage(err, 'Failed to load dataset preview.'));
+      }
     }
   };
 

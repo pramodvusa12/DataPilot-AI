@@ -30,12 +30,16 @@ def run_migrations() -> bool:
         logger.error("Missing tables after migration: %s", missing)
         return False
 
-    # Example additive safe column check (non-destructive)
+    # Additive safe column checks (non-destructive)
     ds_cols = {c["name"] for c in inspector.get_columns("datasets")}
-    if "is_demo" not in ds_cols:
-        with engine.connect() as conn:
+    with engine.connect() as conn:
+        if "is_demo" not in ds_cols:
             conn.execute(text("ALTER TABLE datasets ADD COLUMN is_demo BOOLEAN NOT NULL DEFAULT FALSE"))
-            conn.commit()
+        if "storage_backend" not in ds_cols:
+            conn.execute(text("ALTER TABLE datasets ADD COLUMN storage_backend VARCHAR(20) NOT NULL DEFAULT 'local'"))
+        if "storage_key" not in ds_cols:
+            conn.execute(text("ALTER TABLE datasets ADD COLUMN storage_key VARCHAR(600) NULL"))
+        conn.commit()
 
     return True
 

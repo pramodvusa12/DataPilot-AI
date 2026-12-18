@@ -90,7 +90,7 @@ def get_workspace_overview(workspace_id: int = 1, db: Session = Depends(get_db))
     activity_chart = []
     if chart_source_ds:
         try:
-            df = load_dataframe(chart_source_ds.file_path)
+            df = load_dataframe(chart_source_ds)
             viz = visualization_agent.build_from_dataframe(df, chart_source_ds.name)
             p_chart = viz.get("primary_chart", {})
             xk, yk = p_chart.get("x_key"), p_chart.get("y_key")

@@ -1,6 +1,7 @@
+import io
 from typing import List
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -8,10 +9,11 @@ from app.models.models import Dataset, DatasetColumn
 from app.schemas.schemas import DatasetDetailOut, DatasetOut
 from app.services.dataset_service import (
     dataframe_preview,
-    ensure_safe_storage_path,
+    get_dataset_bytes,
     load_dataframe,
     save_uploaded_dataset,
 )
+from app.services.storage_service import storage_service
 
 router = APIRouter(prefix="/datasets", tags=["Datasets"])
 
@@ -48,7 +50,7 @@ def preview_dataset(dataset_id: int, limit: int = 20, db: Session = Depends(get_
     ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
     if not ds:
         raise HTTPException(status_code=404, detail="Dataset not found.")
-    df = load_dataframe(ds.file_path)
+    df = load_dataframe(ds)
     cols = db.query(DatasetColumn).filter(DatasetColumn.dataset_id == ds.id).all()
     return {
         "dataset_id": ds.id,
@@ -73,8 +75,13 @@ def download_dataset(dataset_id: int, db: Session = Depends(get_db)):
     ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
     if not ds:
         raise HTTPException(status_code=404, detail="Dataset not found.")
-    safe_path = ensure_safe_storage_path(ds.file_path)
-    return FileResponse(path=safe_path, filename=ds.original_filename)
+    raw = get_dataset_bytes(ds)
+    media_type = "text/csv" if ds.file_format == "csv" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    return StreamingResponse(
+        io.BytesIO(raw),
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{ds.original_filename}"'},
+    )
 
 
 @router.delete("/{dataset_id}")
@@ -82,13 +89,12 @@ def delete_dataset(dataset_id: int, db: Session = Depends(get_db)):
     ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
     if not ds:
         raise HTTPException(status_code=404, detail="Dataset not found.")
-    # Do not delete shared demo file on disk if other demo records might use it, only delete uploaded/cleaned files
     if not ds.is_demo:
-        try:
-            safe_path = ensure_safe_storage_path(ds.file_path)
-            safe_path.unlink(missing_ok=True)
-        except HTTPException:
-            pass
+        storage_service.delete_object(
+            getattr(ds, "storage_backend", "local") or "local",
+            getattr(ds, "storage_key", None),
+            ds.file_path,
+        )
     db.delete(ds)
     db.commit()
     return {"status": "deleted", "dataset_id": dataset_id}

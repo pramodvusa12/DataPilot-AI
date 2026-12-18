@@ -53,6 +53,8 @@ class Dataset(Base):
     name = Column(String(255), nullable=False)
     original_filename = Column(String(255), nullable=False)
     file_path = Column(String(600), nullable=False)
+    storage_backend = Column(String(20), nullable=False, default="local")
+    storage_key = Column(String(600), nullable=True)
     file_format = Column(String(20), nullable=False)
     file_size_bytes = Column(Integer, nullable=False, default=0)
     row_count = Column(Integer, nullable=False, default=0)

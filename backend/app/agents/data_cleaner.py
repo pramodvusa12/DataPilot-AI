@@ -28,7 +28,7 @@ class DataCleanerAgent:
     name = "Data Cleaner Agent"
 
     def inspect(self, dataset: Dataset) -> Dict[str, Any]:
-        df = load_dataframe(dataset.file_path)
+        df = load_dataframe(dataset)
         prof = profile_dataframe(df)
 
         issues: List[Dict[str, Any]] = []
@@ -183,7 +183,7 @@ class DataCleanerAgent:
         fill_strategy: str = "auto",
     ) -> Dict[str, Any]:
         start = time.perf_counter()
-        raw_df = load_dataframe(dataset.file_path)
+        raw_df = load_dataframe(dataset)
         before_prof = profile_dataframe(raw_df)
         before_preview = {
             "columns": [str(c) for c in raw_df.columns],

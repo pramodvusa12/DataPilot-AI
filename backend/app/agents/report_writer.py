@@ -158,7 +158,7 @@ class ReportWriterAgent:
         is_demo: bool = False,
     ) -> Report:
         start = time.perf_counter()
-        df = load_dataframe(dataset.file_path)
+        df = load_dataframe(dataset)
         prof = profile_dataframe(df)
         viz = visualization_agent.build_from_dataframe(df, dataset.name)
 

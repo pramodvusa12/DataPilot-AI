@@ -264,7 +264,7 @@ class VisualizationAgent:
         date_end: Optional[str] = None,
     ) -> Dict[str, Any]:
         start = time.perf_counter()
-        df = load_dataframe(dataset.file_path)
+        df = load_dataframe(dataset)
         result = self.build_from_dataframe(
             df=df,
             dataset_name=dataset.name,

@@ -1,8 +1,9 @@
+import io
 import os
 import re
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Union
 
 import numpy as np
 import pandas as pd
@@ -11,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.models.models import Dataset, DatasetColumn
+from app.services.storage_service import storage_service
 
 settings = get_settings()
 
@@ -48,8 +50,32 @@ def ensure_safe_storage_path(file_path: str) -> Path:
     return resolved
 
 
-def load_dataframe(file_path: str) -> pd.DataFrame:
-    safe_path = ensure_safe_storage_path(file_path)
+def _parse_dataframe_bytes(content: bytes, ext: str) -> pd.DataFrame:
+    ext = ext.lower()
+    if ext == ".csv":
+        return pd.read_csv(io.BytesIO(content))
+    if ext in {".xlsx", ".xls"}:
+        return pd.read_excel(io.BytesIO(content))
+    raise HTTPException(status_code=400, detail=f"Unsupported dataset format: {ext}")
+
+
+def get_dataset_bytes(dataset: Dataset) -> bytes:
+    return storage_service.read_bytes(
+        storage_backend=getattr(dataset, "storage_backend", "local") or "local",
+        storage_key=getattr(dataset, "storage_key", None),
+        file_path=dataset.file_path,
+        dataset_name=dataset.name,
+        is_demo=bool(dataset.is_demo),
+    )
+
+
+def load_dataframe(source: Union[Dataset, str]) -> pd.DataFrame:
+    if isinstance(source, Dataset):
+        raw = get_dataset_bytes(source)
+        ext = f".{source.file_format.lower().lstrip('.')}"
+        return _parse_dataframe_bytes(raw, ext)
+
+    safe_path = ensure_safe_storage_path(source)
     ext = safe_path.suffix.lower()
     if ext == ".csv":
         return pd.read_csv(safe_path)
@@ -148,20 +174,36 @@ def persist_dataset_from_df(
     version_number: int = 1,
     is_demo: bool = False,
 ) -> Dataset:
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    buf = io.BytesIO()
     if file_format == "csv":
-        df.to_csv(dest_path, index=False)
+        df.to_csv(buf, index=False)
+        content_type = "text/csv"
     else:
-        df.to_excel(dest_path, index=False)
+        df.to_excel(buf, index=False)
+        content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    raw_bytes = buf.getvalue()
+
+    backend = storage_service.resolve_write_backend(is_demo=is_demo)
+    folder = "samples" if is_demo and not is_cleaned_version else "cleaned"
+    storage_key = f"{folder}/{dest_path.name}" if backend == "s3" or folder == "cleaned" else f"samples/{dest_path.name}"
+
+    stored_ref = storage_service.save_bytes(
+        storage_key=storage_key,
+        data=raw_bytes,
+        backend=backend,
+        content_type=content_type,
+    )
 
     prof = profile_dataframe(df)
     dataset = Dataset(
         workspace_id=workspace_id,
         name=name,
         original_filename=original_filename,
-        file_path=str(dest_path),
+        file_path=stored_ref,
+        storage_backend=backend,
+        storage_key=storage_key,
         file_format=file_format,
-        file_size_bytes=dest_path.stat().st_size,
+        file_size_bytes=len(raw_bytes),
         row_count=prof["row_count"],
         column_count=prof["column_count"],
         quality_score=prof["quality_score"],
@@ -174,15 +216,18 @@ def persist_dataset_from_df(
         version_number=version_number,
         is_demo=is_demo,
     )
-    db.add(dataset)
-    db.flush()
-
-    for col_meta in prof["columns"]:
-        db.add(DatasetColumn(dataset_id=dataset.id, **col_meta))
-
-    db.commit()
-    db.refresh(dataset)
-    return dataset
+    try:
+        db.add(dataset)
+        db.flush()
+        for col_meta in prof["columns"]:
+            db.add(DatasetColumn(dataset_id=dataset.id, **col_meta))
+        db.commit()
+        db.refresh(dataset)
+        return dataset
+    except Exception:
+        db.rollback()
+        storage_service.delete_object(backend, storage_key, stored_ref)
+        raise
 
 
 async def save_uploaded_dataset(db: Session, workspace_id: int, file: UploadFile) -> Dataset:
@@ -204,30 +249,37 @@ async def save_uploaded_dataset(db: Session, workspace_id: int, file: UploadFile
             detail=f"File exceeds maximum size limit of {settings.MAX_UPLOAD_MB} MB.",
         )
 
-    safe_name = sanitize_filename(file.filename)
-    unique_name = f"{uuid.uuid4().hex[:8]}_{safe_name}"
-    dest_path = settings.UPLOAD_DIR / unique_name
-    dest_path.write_bytes(content)
-
     try:
-        df = load_dataframe(str(dest_path))
+        df = _parse_dataframe_bytes(content, ext)
     except HTTPException:
-        dest_path.unlink(missing_ok=True)
         raise
     except Exception as exc:
-        dest_path.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=f"Could not parse spreadsheet: {exc}")
 
     if df.empty or len(df.columns) == 0:
-        dest_path.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail="Uploaded dataset contains no rows or columns.")
+
+    backend = storage_service.resolve_write_backend(is_demo=False)
+    safe_name = sanitize_filename(file.filename)
+    unique_name = f"{uuid.uuid4().hex[:8]}_{safe_name}"
+    storage_key = f"uploads/{unique_name}"
+    content_type = file.content_type or ("text/csv" if ext == ".csv" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+    stored_ref = storage_service.save_bytes(
+        storage_key=storage_key,
+        data=content,
+        backend=backend,
+        content_type=content_type,
+    )
 
     prof = profile_dataframe(df)
     dataset = Dataset(
         workspace_id=workspace_id,
         name=safe_name,
         original_filename=safe_name,
-        file_path=str(dest_path),
+        file_path=stored_ref,
+        storage_backend=backend,
+        storage_key=storage_key,
         file_format=ext.lstrip("."),
         file_size_bytes=len(content),
         row_count=prof["row_count"],
@@ -241,15 +293,18 @@ async def save_uploaded_dataset(db: Session, workspace_id: int, file: UploadFile
         version_number=1,
         is_demo=False,
     )
-    db.add(dataset)
-    db.flush()
-
-    for col_meta in prof["columns"]:
-        db.add(DatasetColumn(dataset_id=dataset.id, **col_meta))
-
-    db.commit()
-    db.refresh(dataset)
-    return dataset
+    try:
+        db.add(dataset)
+        db.flush()
+        for col_meta in prof["columns"]:
+            db.add(DatasetColumn(dataset_id=dataset.id, **col_meta))
+        db.commit()
+        db.refresh(dataset)
+        return dataset
+    except Exception:
+        db.rollback()
+        storage_service.delete_object(backend, storage_key, stored_ref)
+        raise
 
 
 def dataframe_preview(df: pd.DataFrame, limit: int = 20) -> List[Dict[str, Any]]:

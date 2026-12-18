@@ -179,7 +179,7 @@ class OrchestratorAgent:
             except Exception:
                 # Retry once with deterministic fallback SQL
                 query_task.retry_count += 1
-                df_tmp = load_dataframe(working_dataset.file_path)
+                df_tmp = load_dataframe(working_dataset)
                 fallback_sql, _ = query_writer_agent._heuristic_sql(prompt, df_tmp, gen["table_name"])
                 sql_text = fallback_sql
                 exec_res = query_writer_agent.execute_sql(working_dataset, sql_text, row_limit=100)
