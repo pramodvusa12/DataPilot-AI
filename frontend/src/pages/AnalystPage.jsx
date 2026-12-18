@@ -43,6 +43,24 @@ export default function AnalystPage() {
   const [error, setError] = useState(null);
   const [uploading, setUploading] = useState(false);
 
+  const selectSession = useCallback(async (session) => {
+    setActiveSessionId(session.id);
+    if (session.dataset_id) setSelectedDatasetId(String(session.dataset_id));
+    setMessages(session.messages || []);
+    const lastAssistant = [...(session.messages || [])]
+      .reverse()
+      .find((m) => m.role === 'assistant' && m.artifact);
+    setLatestArtifact(lastAssistant?.artifact || null);
+    try {
+      const tasksRes = await api.get('/agents/tasks', {
+        params: { workspace_id: activeWorkspaceId, session_id: session.id },
+      });
+      setAgentSteps(tasksRes.data || []);
+    } catch {
+      setAgentSteps([]);
+    }
+  }, [activeWorkspaceId]);
+
   const loadWorkspaceData = useCallback(async () => {
     try {
       const [dsRes, sessRes] = await Promise.all([
@@ -71,29 +89,11 @@ export default function AnalystPage() {
     } catch (err) {
       setError(getApiErrorMessage(err, 'Unable to load AI analyst workspace.'));
     }
-  }, [activeWorkspaceId]);
+  }, [activeWorkspaceId, activeSessionId, searchParams, selectedDatasetId, selectSession]);
 
   useEffect(() => {
     loadWorkspaceData();
   }, [loadWorkspaceData]);
-
-  const selectSession = async (session) => {
-    setActiveSessionId(session.id);
-    if (session.dataset_id) setSelectedDatasetId(String(session.dataset_id));
-    setMessages(session.messages || []);
-    const lastAssistant = [...(session.messages || [])]
-      .reverse()
-      .find((m) => m.role === 'assistant' && m.artifact);
-    setLatestArtifact(lastAssistant?.artifact || null);
-    try {
-      const tasksRes = await api.get('/agents/tasks', {
-        params: { workspace_id: activeWorkspaceId, session_id: session.id },
-      });
-      setAgentSteps(tasksRes.data || []);
-    } catch {
-      setAgentSteps([]);
-    }
-  };
 
   const handleNewConversation = () => {
     setActiveSessionId(null);

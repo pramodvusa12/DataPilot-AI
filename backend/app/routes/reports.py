@@ -1,3 +1,4 @@
+from pathlib import Path
 import uuid
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException
@@ -5,11 +6,13 @@ from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.agents.report_writer import report_writer_agent
+from app.config import get_settings
 from app.database import get_db
 from app.models.models import AgentLog, AgentTask, Dataset, Report
 from app.schemas.schemas import ReportGenerateRequest
 from app.services.dataset_service import ensure_safe_storage_path
 
+settings = get_settings()
 router = APIRouter(prefix="/reports", tags=["Reports"])
 
 
@@ -92,21 +95,53 @@ def generate_report(payload: ReportGenerateRequest, db: Session = Depends(get_db
     return _serialize_report(report, ds.name)
 
 
+def _ensure_report_file(rep: Report, kind: str, db: Session) -> Path:
+    """Return existing PDF/CSV report path, or regenerate from persisted DB report fields if ephemeral storage was cleared."""
+    raw_path = rep.pdf_path if kind == "pdf" else rep.csv_path
+    if raw_path:
+        p = Path(raw_path)
+        if p.exists():
+            return ensure_safe_storage_path(str(p))
+
+    ds = db.query(Dataset).filter(Dataset.id == rep.dataset_id).first() if rep.dataset_id else None
+    settings.REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    new_path = settings.REPORTS_DIR / f"report_{rep.id}.{kind}"
+    payload = {
+        "title": rep.title,
+        "dataset_name": ds.name if ds else "Workspace Dataset",
+        "executive_summary": rep.executive_summary,
+        "dataset_overview": rep.dataset_overview_json or {"rows": 0, "columns": 0, "quality_score": 100.0},
+        "kpis": rep.kpis_json or [],
+        "findings": rep.findings_json or [],
+        "charts": rep.charts_json or [],
+        "recommendations": rep.recommendations_json or [],
+        "conclusion": rep.conclusion or "",
+    }
+    if kind == "pdf":
+        report_writer_agent._build_pdf(payload, new_path)
+        rep.pdf_path = str(new_path)
+    else:
+        report_writer_agent._build_csv(payload, new_path)
+        rep.csv_path = str(new_path)
+    db.commit()
+    return ensure_safe_storage_path(str(new_path))
+
+
 @router.get("/{report_id}/download/pdf")
 def download_report_pdf(report_id: int, db: Session = Depends(get_db)):
     rep = db.query(Report).filter(Report.id == report_id).first()
-    if not rep or not rep.pdf_path:
+    if not rep:
         raise HTTPException(status_code=404, detail="Report PDF not found.")
-    safe_path = ensure_safe_storage_path(rep.pdf_path)
+    safe_path = _ensure_report_file(rep, "pdf", db)
     return FileResponse(path=safe_path, media_type="application/pdf", filename=f"datapilot_report_{rep.id}.pdf")
 
 
 @router.get("/{report_id}/download/csv")
 def download_report_csv(report_id: int, db: Session = Depends(get_db)):
     rep = db.query(Report).filter(Report.id == report_id).first()
-    if not rep or not rep.csv_path:
+    if not rep:
         raise HTTPException(status_code=404, detail="Report CSV not found.")
-    safe_path = ensure_safe_storage_path(rep.csv_path)
+    safe_path = _ensure_report_file(rep, "csv", db)
     return FileResponse(path=safe_path, media_type="text/csv", filename=f"datapilot_report_{rep.id}.csv")
 
 

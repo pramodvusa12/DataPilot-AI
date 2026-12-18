@@ -1,4 +1,3 @@
-
 import logging
 import time
 from collections import defaultdict, deque
@@ -9,19 +8,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.config import get_settings
-from app.database import SessionLocal, check_db_health
-from app.migrations import run_migrations
-from app.routes import (
-    agents,
-    analysis,
-    cleaning,
-    datasets,
-    reports,
-    sql,
-    visualization,
-    workspace,
-)
 from app.services.llm_service import llm_service
+
+# --------------------------------------------------
+# LOGGING
+# --------------------------------------------------
 
 logging.basicConfig(
     level=logging.INFO,
@@ -34,58 +25,85 @@ settings = get_settings()
 _rate_buckets: dict[str, deque] = defaultdict(deque)
 
 
-def is_database_configured():
-    """Check whether a database URL has been configured."""
-    try:
-        from app.config import get_settings
+# --------------------------------------------------
+# DATABASE CONFIGURATION
+# --------------------------------------------------
 
-        database_url = get_settings().DATABASE_URL
-        return bool(database_url and database_url.strip())
-    except Exception:
-        return False
+def is_database_configured() -> bool:
+    database_url = getattr(settings, "DATABASE_URL", None)
+    return bool(database_url and str(database_url).strip())
 
+
+# --------------------------------------------------
+# CORS CONFIGURATION
+# --------------------------------------------------
+
+configured_origins = getattr(settings, "CORS_ORIGINS", [])
+
+cors_origins = {
+    origin.strip().rstrip("/")
+    for origin in configured_origins
+    if origin and origin.strip() and origin.strip() != "*"
+}
+
+# Production Vercel frontend
+cors_origins.add("https://data-pilot-ai-green.vercel.app")
+
+# Local development frontends
+cors_origins.add("http://localhost:5173")
+cors_origins.add("http://127.0.0.1:5173")
+
+logger.info("Allowed CORS origins: %s", sorted(cors_origins))
+
+
+# --------------------------------------------------
+# APPLICATION STARTUP
+# --------------------------------------------------
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
+async def lifespan(app: FastAPI):
     logger.info("Starting DataPilot AI backend...")
+    logger.info("Registered routes: %s", len(app.routes))
 
     if is_database_configured():
         try:
+            from app.migrations import run_migrations
+
             db_ok = run_migrations()
 
             if db_ok:
+                from app.database import SessionLocal
+                from app.services.seed_service import (
+                    ensure_default_workspace_and_samples,
+                )
+
                 db = SessionLocal()
                 try:
-                    from app.services.seed_service import (
-                        ensure_default_workspace_and_samples,
-                    )
                     ensure_default_workspace_and_samples(db)
                 finally:
                     db.close()
             else:
-                logger.warning(
-                    "Database unavailable. Starting without database initialization."
-                )
+                logger.warning("Database unavailable. Continuing startup.")
+
         except Exception:
-            logger.exception(
-                "Database initialization failed. Backend will continue."
-            )
+            logger.exception("Database initialization failed.")
     else:
-        logger.info(
-            "No DATABASE_URL configured. Running in database-free mode."
-        )
+        logger.info("Running in database-free mode.")
 
     logger.info("DataPilot AI backend startup complete.")
+
     yield
+
     logger.info("DataPilot AI backend shutting down.")
 
 
+# --------------------------------------------------
+# FASTAPI APPLICATION
+# --------------------------------------------------
+
 app = FastAPI(
-    title="DataPilot AI — Multi-Agent AI Data Analyst Platform",
-    description=(
-        "Authentication-free multi-agent AI Data Analyst API "
-        "powered by FastAPI, Pandas and Python."
-    ),
+    title="DataPilot AI - Multi-Agent AI Data Analyst Platform",
+    description="Authentication-free multi-agent AI Data Analyst API.",
     version=settings.APP_VERSION,
     docs_url="/docs",
     redoc_url="/redoc",
@@ -93,31 +111,24 @@ app = FastAPI(
 )
 
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.CORS_ORIGINS,
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Accept", "Authorization"],
-)
-
+# --------------------------------------------------
+# MIDDLEWARE (Register rate-limiter before CORSMiddleware so CORS wraps ALL responses)
+# --------------------------------------------------
 
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
-    if request.url.path.startswith("/api/"):
+    if request.method != "OPTIONS" and request.url.path.startswith("/api/"):
         client_ip = request.client.host if request.client else "local"
         now = time.time()
         bucket = _rate_buckets[client_ip]
 
-        while bucket and now - bucket[0] > 60.0:
+        while bucket and now - bucket[0] > 60:
             bucket.popleft()
 
         if len(bucket) >= settings.RATE_LIMIT_PER_MINUTE:
             return JSONResponse(
                 status_code=429,
-                content={
-                    "detail": "Rate limit exceeded. Please retry shortly."
-                },
+                content={"detail": "Rate limit exceeded. Retry shortly."},
             )
 
         bucket.append(now)
@@ -125,9 +136,29 @@ async def rate_limit_middleware(request: Request, call_next):
     return await call_next(request)
 
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=sorted(cors_origins),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Accept", "Authorization"],
+)
+
+
+# --------------------------------------------------
+# GLOBAL EXCEPTION HANDLER
+# --------------------------------------------------
+
 @app.exception_handler(Exception)
-async def safe_exception_handler(_request: Request, exc: Exception):
-    logger.exception("Unhandled backend error: %s", exc)
+async def safe_exception_handler(
+    request: Request,
+    exc: Exception,
+):
+    logger.exception(
+        "Backend error on %s %s",
+        request.method,
+        request.url.path,
+    )
 
     return JSONResponse(
         status_code=500,
@@ -137,42 +168,84 @@ async def safe_exception_handler(_request: Request, exc: Exception):
     )
 
 
+# --------------------------------------------------
+# ROOT ENDPOINT
+# --------------------------------------------------
+
 @app.get("/", tags=["System"])
-def root():
+async def root():
     return {
         "message": "DataPilot AI Backend is running",
         "status": "healthy",
+        "service": "DataPilot AI",
+        "version": settings.APP_VERSION,
         "docs": "/docs",
-        "api_health": "/api/health",
+        "redoc": "/redoc",
+        "health": "/api/health",
         "database_mode": (
-            "configured" if is_database_configured() else "database-free"
+            "configured" if is_database_configured()
+            else "database-free"
         ),
     }
 
 
+# --------------------------------------------------
+# HEALTH CHECK
+# --------------------------------------------------
+
 @app.get("/api/health", tags=["System"])
-def health_check():
-    db_connected = False
+async def health_check():
+    database_configured = is_database_configured()
+    database_connected = False
 
-    if is_database_configured():
+    if database_configured:
         try:
-            db_connected = check_db_health()
+            from app.database import check_db_health
+            database_connected = check_db_health()
         except Exception:
-            logger.warning("Database health check failed.", exc_info=True)
+            logger.exception("Database health check failed.")
 
-    llm_stat = llm_service.get_status()
+    try:
+        llm_stat = llm_service.get_status()
+    except Exception:
+        logger.exception("LLM status check failed.")
+        llm_stat = {
+            "mode": "unavailable",
+            "llm_provider": "unavailable",
+        }
 
     return {
-        "status": "ok" if not is_database_configured() or db_connected else "degraded",
-        "database_connected": db_connected,
-        "database_mode": (
-            "configured" if is_database_configured() else "database-free"
+        "status": (
+            "healthy"
+            if not database_configured or database_connected
+            else "degraded"
         ),
-        "llm_mode": llm_stat["mode"],
-        "llm_provider": llm_stat["llm_provider"],
+        "service": "DataPilot AI",
+        "database_connected": database_connected,
+        "database_mode": (
+            "configured" if database_configured
+            else "database-free"
+        ),
+        "llm_mode": llm_stat.get("mode", "unknown"),
+        "llm_provider": llm_stat.get("llm_provider", "unknown"),
         "version": settings.APP_VERSION,
     }
 
+
+# --------------------------------------------------
+# API ROUTERS
+# --------------------------------------------------
+
+from app.routes import (
+    agents,
+    analysis,
+    cleaning,
+    datasets,
+    reports,
+    sql,
+    visualization,
+    workspace,
+)
 
 app.include_router(workspace.router, prefix="/api")
 app.include_router(datasets.router, prefix="/api")
@@ -182,3 +255,5 @@ app.include_router(visualization.router, prefix="/api")
 app.include_router(reports.router, prefix="/api")
 app.include_router(agents.router, prefix="/api")
 app.include_router(analysis.router, prefix="/api")
+
+logger.info("DataPilot AI routes registered successfully.")

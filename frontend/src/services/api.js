@@ -1,26 +1,37 @@
-
 import axios from 'axios';
 
-// Backend URL from Vercel environment variables
+// Backend URL from environment variables, with production Render fallback
 const RAW_API_URL =
-  import.meta.env.VITE_API_URL ||
-  'http://localhost:8000';
+  (import.meta.env.VITE_API_URL || '').trim() ||
+  (import.meta.env.PROD
+    ? 'https://datapilot-ai-backend-yo8r.onrender.com'
+    : 'http://localhost:8000');
 
-// Normalize the URL and ensure /api is included exactly once
-const normalizedUrl = RAW_API_URL.trim().replace(/\/+$/, '');
+// Normalize trailing slashes and ensure /api suffix appears exactly once
+const normalizedUrl = RAW_API_URL.replace(/\/+$/, '');
 
 const API_BASE_URL = normalizedUrl.endsWith('/api')
   ? normalizedUrl
   : `${normalizedUrl}/api`;
 
-// Axios instance
+// Centralized Axios instance (let Axios set Content-Type per payload so FormData uploads keep multipart boundary)
 export const api = axios.create({
   baseURL: API_BASE_URL,
   timeout: 60000,
   headers: {
-    'Content-Type': 'application/json',
     Accept: 'application/json',
   },
+});
+
+api.interceptors.request.use((config) => {
+  if (config.data instanceof FormData && config.headers) {
+    if (typeof config.headers.delete === 'function') {
+      config.headers.delete('Content-Type');
+    } else {
+      delete config.headers['Content-Type'];
+    }
+  }
+  return config;
 });
 
 // Centralized API error handling

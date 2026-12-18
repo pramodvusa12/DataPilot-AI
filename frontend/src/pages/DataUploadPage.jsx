@@ -55,6 +55,14 @@ export default function DataUploadPage() {
       setError('Unsupported file format. Please upload a .CSV, .XLSX, or .XLS file.');
       return;
     }
+    if (file.size === 0) {
+      setError('Selected file is empty. Please choose a non-empty dataset.');
+      return;
+    }
+    if (file.size > 100 * 1024 * 1024) {
+      setError('File exceeds the 100 MB upload limit.');
+      return;
+    }
 
     setError(null);
     setSuccessMsg(null);
@@ -134,7 +142,11 @@ export default function DataUploadPage() {
             type="file"
             accept=".csv,.xlsx,.xls"
             className="hidden"
-            onChange={(e) => handleUploadFile(e.target.files?.[0])}
+            onChange={(e) => {
+              const selected = e.target.files?.[0];
+              e.target.value = '';
+              if (selected) handleUploadFile(selected);
+            }}
           />
           <button
             type="button"

@@ -35,6 +35,17 @@ def client():
 
 
 def test_health_and_workspaces_no_auth(client):
+    root = client.get("/")
+    assert root.status_code == 200
+    root_data = root.json()
+    assert root_data["status"] == "healthy"
+    assert root_data["message"] == "DataPilot AI Backend is running"
+    assert root_data["docs"] == "/docs"
+    assert root_data["redoc"] == "/redoc"
+
+    assert client.get("/docs").status_code == 200
+    assert client.get("/redoc").status_code == 200
+
     r = client.get("/api/health")
     assert r.status_code == 200
     assert r.json()["database_connected"] is True
@@ -184,3 +195,32 @@ def test_visualization_report_and_orchestrator(client):
     ov = client.get("/api/workspace/overview?workspace_id=1")
     assert ov.status_code == 200
     assert ov.json()["kpis"]["total_datasets"] >= 2
+
+
+def test_cors_preflight_and_tidb_ssl_url_helper(client):
+    from app.database import _prepare_mysql_url_and_connect_args
+
+    # Verify TiDB Cloud URL automatically gets TLS connect_args and strips raw query flags
+    clean_url, connect_args = _prepare_mysql_url_and_connect_args(
+        "mysql+pymysql://user:pass@gateway01.ap-southeast-1.prod.aws.tidbcloud.com:4000/test?ssl_verify_cert=true&ssl_mode=VERIFY_IDENTITY"
+    )
+    assert "ssl_verify_cert" not in clean_url.query
+    assert "ssl_mode" not in clean_url.query
+    assert "ssl" in connect_args and "ca" in connect_args["ssl"]
+
+    # Verify CORS headers on Vercel production origin & OPTIONS preflight
+    origin = "https://data-pilot-ai-green.vercel.app"
+    pre = client.options(
+        "/api/workspace/overview",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "Content-Type,Accept",
+        },
+    )
+    assert pre.status_code == 200
+    assert pre.headers.get("access-control-allow-origin") == origin
+
+    get_res = client.get("/api/workspaces", headers={"Origin": origin})
+    assert get_res.status_code == 200
+    assert get_res.headers.get("access-control-allow-origin") == origin

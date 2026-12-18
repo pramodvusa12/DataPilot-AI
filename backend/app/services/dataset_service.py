@@ -31,8 +31,16 @@ def sanitize_table_name(name: str) -> str:
 
 def ensure_safe_storage_path(file_path: str) -> Path:
     """Prevent arbitrary filesystem access by confining reads to backend/storage."""
-    resolved = Path(file_path).resolve()
     storage_root = settings.STORAGE_DIR.resolve()
+    candidate = Path(file_path)
+
+    # Support sample file relocation across environments (e.g., Windows -> Render Linux container)
+    if not candidate.exists():
+        sample_fallback = (settings.SAMPLE_DIR / candidate.name).resolve()
+        if str(sample_fallback).startswith(str(storage_root)) and sample_fallback.exists():
+            return sample_fallback
+
+    resolved = candidate.resolve()
     if not str(resolved).startswith(str(storage_root)):
         raise HTTPException(status_code=403, detail="Access outside workspace storage is forbidden.")
     if not resolved.exists():
