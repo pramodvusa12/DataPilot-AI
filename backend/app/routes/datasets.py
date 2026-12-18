@@ -50,7 +50,7 @@ def preview_dataset(dataset_id: int, limit: int = 20, db: Session = Depends(get_
     ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
     if not ds:
         raise HTTPException(status_code=404, detail="Dataset not found.")
-    df = load_dataframe(ds)
+    df = load_dataframe(ds, db=db)
     cols = db.query(DatasetColumn).filter(DatasetColumn.dataset_id == ds.id).all()
     return {
         "dataset_id": ds.id,
@@ -75,8 +75,10 @@ def download_dataset(dataset_id: int, db: Session = Depends(get_db)):
     ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
     if not ds:
         raise HTTPException(status_code=404, detail="Dataset not found.")
-    raw = get_dataset_bytes(ds)
-    media_type = "text/csv" if ds.file_format == "csv" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    raw = get_dataset_bytes(ds, db=db)
+    media_type = getattr(ds, "mime_type", None) or (
+        "text/csv" if ds.file_format == "csv" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
     return StreamingResponse(
         io.BytesIO(raw),
         media_type=media_type,
@@ -90,11 +92,7 @@ def delete_dataset(dataset_id: int, db: Session = Depends(get_db)):
     if not ds:
         raise HTTPException(status_code=404, detail="Dataset not found.")
     if not ds.is_demo:
-        storage_service.delete_object(
-            getattr(ds, "storage_backend", "local") or "local",
-            getattr(ds, "storage_key", None),
-            ds.file_path,
-        )
+        storage_service.delete_local_leftover(ds)
     db.delete(ds)
     db.commit()
     return {"status": "deleted", "dataset_id": dataset_id}

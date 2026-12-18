@@ -21,23 +21,13 @@ class Settings:
         os.getenv("DATABASE_URL", "").strip() or None
     )
 
-    # Storage paths & object storage configuration
+    # Storage paths & TiDB chunked LONGBLOB configuration
     STORAGE_DIR: Path = BASE_DIR / "storage"
     UPLOAD_DIR: Path = STORAGE_DIR / "uploads"
     CLEANED_DIR: Path = STORAGE_DIR / "cleaned"
     REPORTS_DIR: Path = STORAGE_DIR / "reports"
     SAMPLE_DIR: Path = STORAGE_DIR / "samples"
-
-    IS_PRODUCTION: bool = (
-        os.getenv("RENDER", "").lower() == "true"
-        or os.getenv("ENV", "").lower() == "production"
-    )
-    STORAGE_BACKEND: str = os.getenv("STORAGE_BACKEND", "auto").strip().lower()
-    S3_BUCKET: str = os.getenv("S3_BUCKET", "").strip()
-    S3_ENDPOINT_URL: str = os.getenv("S3_ENDPOINT_URL", "").strip()
-    S3_ACCESS_KEY_ID: str = os.getenv("S3_ACCESS_KEY_ID", "").strip()
-    S3_SECRET_ACCESS_KEY: str = os.getenv("S3_SECRET_ACCESS_KEY", "").strip()
-    S3_REGION: str = os.getenv("S3_REGION", "auto").strip() or "auto"
+    DB_CHUNK_SIZE_BYTES: int = int(os.getenv("DB_CHUNK_SIZE_BYTES", str(4 * 1024 * 1024)))
 
     # Security and upload limits
     MAX_UPLOAD_MB: int = int(os.getenv("MAX_UPLOAD_MB", "100"))

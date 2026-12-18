@@ -8,10 +8,12 @@ from sqlalchemy import (
     Index,
     Integer,
     JSON,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
 )
+from sqlalchemy.dialects.mysql import LONGBLOB
 from sqlalchemy.orm import relationship
 
 from app.database import Base
@@ -53,8 +55,9 @@ class Dataset(Base):
     name = Column(String(255), nullable=False)
     original_filename = Column(String(255), nullable=False)
     file_path = Column(String(600), nullable=False)
-    storage_backend = Column(String(20), nullable=False, default="local")
+    storage_backend = Column(String(20), nullable=False, default="tidb")
     storage_key = Column(String(600), nullable=True)
+    mime_type = Column(String(120), nullable=True)
     file_format = Column(String(20), nullable=False)
     file_size_bytes = Column(Integer, nullable=False, default=0)
     row_count = Column(Integer, nullable=False, default=0)
@@ -72,6 +75,22 @@ class Dataset(Base):
 
     workspace = relationship("Workspace", back_populates="datasets")
     columns = relationship("DatasetColumn", back_populates="dataset", cascade="all, delete-orphan")
+    file_chunks = relationship("DatasetFileChunk", back_populates="dataset", cascade="all, delete-orphan")
+
+
+class DatasetFileChunk(Base):
+    __tablename__ = "dataset_file_chunks"
+    __table_args__ = (
+        UniqueConstraint("dataset_id", "chunk_index", name="uq_dataset_chunk_idx"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    dataset_id = Column(Integer, ForeignKey("datasets.id", ondelete="CASCADE"), nullable=False, index=True)
+    chunk_index = Column(Integer, nullable=False)
+    chunk_size = Column(Integer, nullable=False)
+    chunk_data = Column(LargeBinary().with_variant(LONGBLOB, "mysql"), nullable=False)
+
+    dataset = relationship("Dataset", back_populates="file_chunks")
 
 
 class DatasetColumn(Base):

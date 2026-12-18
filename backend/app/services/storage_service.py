@@ -1,110 +1,23 @@
 import logging
-import os
 from pathlib import Path
 from typing import Optional
 
 from fastapi import HTTPException
+from sqlalchemy.orm import Session
 
 from app.config import get_settings
+from app.models.models import Dataset, DatasetFileChunk
 
 logger = logging.getLogger("datapilot.storage")
 
 
 class StorageService:
     """
-    Unified persistence layer for dataset files.
-    - Local development: stores files under backend/storage/ with relative storage keys.
-    - Production (Render): requires S3-compatible object storage (Cloudflare R2 or Amazon S3)
-      and never silently falls back to ephemeral container disk when credentials are missing.
+    TiDB/MySQL-backed persistent file storage for uploaded & cleaned datasets.
+    Splits file bytes into safe 4 MB LONGBLOB chunks in `dataset_file_chunks` so
+    files up to 100 MB persist across Render restarts without exceeding TiDB's
+    single KV-entry / packet limits.
     """
-
-    def __init__(self) -> None:
-        self._s3_client = None
-
-    @staticmethod
-    def _is_s3_configured() -> bool:
-        settings = get_settings()
-        return bool(
-            settings.S3_BUCKET
-            and settings.S3_ACCESS_KEY_ID
-            and settings.S3_SECRET_ACCESS_KEY
-        )
-
-    @staticmethod
-    def _is_production_runtime() -> bool:
-        settings = get_settings()
-        return (
-            settings.IS_PRODUCTION
-            or os.getenv("RENDER", "").lower() == "true"
-            or os.getenv("ENV", "").lower() == "production"
-        )
-
-    def resolve_write_backend(self, is_demo: bool = False) -> str:
-        """
-        Determine which storage backend to use for saving a dataset file.
-        Demo samples can be regenerated on disk, whereas user uploads/cleaned files
-        in production MUST use persistent object storage.
-        """
-        settings = get_settings()
-        pref = (os.getenv("STORAGE_BACKEND", settings.STORAGE_BACKEND) or "auto").strip().lower()
-
-        if pref == "local":
-            if self._is_production_runtime() and not is_demo:
-                raise HTTPException(
-                    status_code=503,
-                    detail=(
-                        "Ephemeral local storage is disabled in production. "
-                        "Configure S3_BUCKET, S3_ACCESS_KEY_ID, and S3_SECRET_ACCESS_KEY "
-                        "(plus S3_ENDPOINT_URL for Cloudflare R2) to persist uploaded datasets."
-                    ),
-                )
-            return "local"
-
-        if pref == "s3":
-            if not self._is_s3_configured():
-                raise HTTPException(
-                    status_code=503,
-                    detail=(
-                        "Persistent object storage (S3/R2) is selected but credentials are missing. "
-                        "Set S3_BUCKET, S3_ACCESS_KEY_ID, and S3_SECRET_ACCESS_KEY in backend environment variables."
-                    ),
-                )
-            return "s3"
-
-        # auto mode
-        if self._is_s3_configured():
-            return "s3"
-
-        if self._is_production_runtime() and not is_demo:
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "Persistent object storage (Cloudflare R2 or Amazon S3) is not configured on Render. "
-                    "Set S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, and S3_ENDPOINT_URL (for R2) "
-                    "in Render environment variables so uploaded datasets persist across restarts."
-                ),
-            )
-
-        return "local"
-
-    def _get_s3_client(self):
-        if self._s3_client is not None:
-            return self._s3_client
-        import boto3
-        from botocore.config import Config
-
-        settings = get_settings()
-        kwargs = {
-            "service_name": "s3",
-            "aws_access_key_id": settings.S3_ACCESS_KEY_ID,
-            "aws_secret_access_key": settings.S3_SECRET_ACCESS_KEY,
-            "region_name": settings.S3_REGION or "auto",
-            "config": Config(signature_version="s3v4"),
-        }
-        if settings.S3_ENDPOINT_URL:
-            kwargs["endpoint_url"] = settings.S3_ENDPOINT_URL
-        self._s3_client = boto3.client(**kwargs)
-        return self._s3_client
 
     @staticmethod
     def resolve_local_path(storage_key_or_path: str) -> Path:
@@ -117,70 +30,70 @@ class StorageService:
             raise HTTPException(status_code=403, detail="Access outside workspace storage is forbidden.")
         return candidate
 
-    def save_bytes(self, storage_key: str, data: bytes, backend: str, content_type: str = "application/octet-stream") -> str:
-        """
-        Save file bytes to the target backend and verify existence before returning.
-        Returns the canonical file_path / storage reference.
-        """
-        clean_key = storage_key.lstrip("/").replace("\\", "/")
-        if backend == "s3":
-            settings = get_settings()
-            client = self._get_s3_client()
-            client.put_object(
-                Bucket=settings.S3_BUCKET,
-                Key=clean_key,
-                Body=data,
-                ContentType=content_type,
+    def save_dataset_bytes(self, db: Session, dataset: Dataset, raw_bytes: bytes) -> None:
+        """Persist file bytes as ordered LONGBLOB chunks in TiDB and verify byte integrity."""
+        settings = get_settings()
+        chunk_size = max(1, settings.DB_CHUNK_SIZE_BYTES)
+
+        # Clear any prior chunks for this dataset id (idempotent)
+        db.query(DatasetFileChunk).filter(DatasetFileChunk.dataset_id == dataset.id).delete()
+
+        total_written = 0
+        chunk_index = 0
+        for offset in range(0, len(raw_bytes), chunk_size):
+            piece = raw_bytes[offset : offset + chunk_size]
+            db.add(
+                DatasetFileChunk(
+                    dataset_id=dataset.id,
+                    chunk_index=chunk_index,
+                    chunk_size=len(piece),
+                    chunk_data=piece,
+                )
             )
-            # Verify object exists in bucket before metadata commit
-            client.head_object(Bucket=settings.S3_BUCKET, Key=clean_key)
-            return f"s3://{settings.S3_BUCKET}/{clean_key}"
+            total_written += len(piece)
+            chunk_index += 1
 
-        dest_path = self.resolve_local_path(clean_key)
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        dest_path.write_bytes(data)
-        if not dest_path.exists() or dest_path.stat().st_size != len(data):
-            raise HTTPException(status_code=500, detail="Failed to verify saved dataset file on disk.")
-        return str(dest_path)
+        db.flush()
 
-    def read_bytes(
-        self,
-        storage_backend: str,
-        storage_key: Optional[str],
-        file_path: str,
-        dataset_name: str = "dataset",
-        is_demo: bool = False,
-    ) -> bytes:
-        if storage_backend == "s3":
-            if not self._is_s3_configured():
-                raise HTTPException(
-                    status_code=503,
-                    detail="S3/R2 object storage credentials are not configured to read this dataset.",
-                )
-            key = (storage_key or "").lstrip("/")
-            if not key and file_path.startswith("s3://"):
-                key = file_path.split("/", 3)[3] if len(file_path.split("/", 3)) == 4 else ""
-            settings = get_settings()
-            client = self._get_s3_client()
-            try:
-                resp = client.get_object(Bucket=settings.S3_BUCKET, Key=key)
-                return resp["Body"].read()
-            except Exception as exc:
-                logger.warning("Missing S3 object %s: %s", key, exc)
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"Dataset file '{dataset_name}' was not found in persistent object storage. Please re-upload it.",
-                )
+        # Verify persisted chunk sizes match uploaded bytes before commit
+        verified_rows = (
+            db.query(DatasetFileChunk.chunk_size)
+            .filter(DatasetFileChunk.dataset_id == dataset.id)
+            .all()
+        )
+        if sum(r[0] for r in verified_rows) != len(raw_bytes):
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to verify dataset file bytes in TiDB storage.",
+            )
 
-        # Local backend lookup: try storage_key first, then file_path, then sample fallback if demo
+        dataset.storage_backend = "tidb"
+        dataset.storage_key = f"tidb://dataset/{dataset.id}"
+
+    def read_dataset_bytes(self, dataset: Dataset, db: Optional[Session] = None) -> bytes:
+        """
+        Read dataset bytes from TiDB `dataset_file_chunks`.
+        Falls back to local disk ONLY for legacy `local` records or demo samples.
+        """
+        if db is not None:
+            chunks = (
+                db.query(DatasetFileChunk)
+                .filter(DatasetFileChunk.dataset_id == dataset.id)
+                .order_by(DatasetFileChunk.chunk_index.asc())
+                .all()
+            )
+            if chunks:
+                return b"".join(c.chunk_data for c in chunks)
+
+        # Legacy local record or demo sample fallback
         settings = get_settings()
         candidates = []
-        if storage_key:
-            candidates.append(self.resolve_local_path(storage_key))
-        if file_path and not file_path.startswith("s3://"):
-            candidates.append(self.resolve_local_path(file_path))
-        if is_demo:
-            candidates.append((settings.SAMPLE_DIR / Path(file_path).name).resolve())
+        if dataset.storage_key and not dataset.storage_key.startswith(("tidb://", "s3://")):
+            candidates.append(self.resolve_local_path(dataset.storage_key))
+        if dataset.file_path and not dataset.file_path.startswith(("tidb://", "s3://")):
+            candidates.append(self.resolve_local_path(dataset.file_path))
+        if dataset.is_demo:
+            candidates.append((settings.SAMPLE_DIR / Path(dataset.file_path).name).resolve())
 
         for path in candidates:
             if path.exists() and path.is_file():
@@ -189,28 +102,15 @@ class StorageService:
         raise HTTPException(
             status_code=404,
             detail=(
-                f"Dataset file '{dataset_name}' is missing from server storage "
-                "(likely cleared by an ephemeral container restart). Please re-upload this dataset."
+                f"Dataset file '{dataset.name}' is missing from TiDB and server storage "
+                "(legacy pre-TiDB upload). Please re-upload this dataset."
             ),
         )
 
-    def delete_object(self, storage_backend: str, storage_key: Optional[str], file_path: str) -> None:
-        if storage_backend == "s3":
-            if not self._is_s3_configured():
-                return
-            key = (storage_key or "").lstrip("/")
-            if not key and file_path.startswith("s3://"):
-                key = file_path.split("/", 3)[3] if len(file_path.split("/", 3)) == 4 else ""
-            if key:
-                try:
-                    settings = get_settings()
-                    self._get_s3_client().delete_object(Bucket=settings.S3_BUCKET, Key=key)
-                except Exception as exc:
-                    logger.warning("Failed to delete S3 object %s: %s", key, exc)
-            return
-
-        for ref in filter(None, [storage_key, file_path]):
-            if ref.startswith("s3://"):
+    def delete_local_leftover(self, dataset: Dataset) -> None:
+        """Clean up any optional local file if deleting a legacy local dataset."""
+        for ref in filter(None, [dataset.storage_key, dataset.file_path]):
+            if ref.startswith(("tidb://", "s3://")):
                 continue
             try:
                 p = self.resolve_local_path(ref)

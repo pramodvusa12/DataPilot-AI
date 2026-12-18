@@ -3,7 +3,7 @@ import os
 import re
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Union
+from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 import pandas as pd
@@ -59,19 +59,21 @@ def _parse_dataframe_bytes(content: bytes, ext: str) -> pd.DataFrame:
     raise HTTPException(status_code=400, detail=f"Unsupported dataset format: {ext}")
 
 
-def get_dataset_bytes(dataset: Dataset) -> bytes:
-    return storage_service.read_bytes(
-        storage_backend=getattr(dataset, "storage_backend", "local") or "local",
-        storage_key=getattr(dataset, "storage_key", None),
-        file_path=dataset.file_path,
-        dataset_name=dataset.name,
-        is_demo=bool(dataset.is_demo),
-    )
+def get_dataset_bytes(dataset: Dataset, db: Optional[Session] = None) -> bytes:
+    if db is None:
+        from app.database import SessionLocal
+
+        temp_db = SessionLocal()
+        try:
+            return storage_service.read_dataset_bytes(dataset, db=temp_db)
+        finally:
+            temp_db.close()
+    return storage_service.read_dataset_bytes(dataset, db=db)
 
 
-def load_dataframe(source: Union[Dataset, str]) -> pd.DataFrame:
+def load_dataframe(source: Union[Dataset, str], db: Optional[Session] = None) -> pd.DataFrame:
     if isinstance(source, Dataset):
-        raw = get_dataset_bytes(source)
+        raw = get_dataset_bytes(source, db=db)
         ext = f".{source.file_format.lower().lstrip('.')}"
         return _parse_dataframe_bytes(raw, ext)
 
@@ -177,31 +179,21 @@ def persist_dataset_from_df(
     buf = io.BytesIO()
     if file_format == "csv":
         df.to_csv(buf, index=False)
-        content_type = "text/csv"
+        mime_type = "text/csv"
     else:
         df.to_excel(buf, index=False)
-        content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        mime_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     raw_bytes = buf.getvalue()
-
-    backend = storage_service.resolve_write_backend(is_demo=is_demo)
-    folder = "samples" if is_demo and not is_cleaned_version else "cleaned"
-    storage_key = f"{folder}/{dest_path.name}" if backend == "s3" or folder == "cleaned" else f"samples/{dest_path.name}"
-
-    stored_ref = storage_service.save_bytes(
-        storage_key=storage_key,
-        data=raw_bytes,
-        backend=backend,
-        content_type=content_type,
-    )
 
     prof = profile_dataframe(df)
     dataset = Dataset(
         workspace_id=workspace_id,
         name=name,
         original_filename=original_filename,
-        file_path=stored_ref,
-        storage_backend=backend,
-        storage_key=storage_key,
+        file_path=f"tidb://{dest_path.name}",
+        storage_backend="tidb",
+        storage_key=None,
+        mime_type=mime_type,
         file_format=file_format,
         file_size_bytes=len(raw_bytes),
         row_count=prof["row_count"],
@@ -221,12 +213,13 @@ def persist_dataset_from_df(
         db.flush()
         for col_meta in prof["columns"]:
             db.add(DatasetColumn(dataset_id=dataset.id, **col_meta))
+        storage_service.save_dataset_bytes(db=db, dataset=dataset, raw_bytes=raw_bytes)
+        dataset.file_path = f"tidb://dataset/{dataset.id}/{dest_path.name}"
         db.commit()
         db.refresh(dataset)
         return dataset
     except Exception:
         db.rollback()
-        storage_service.delete_object(backend, storage_key, stored_ref)
         raise
 
 
@@ -259,17 +252,12 @@ async def save_uploaded_dataset(db: Session, workspace_id: int, file: UploadFile
     if df.empty or len(df.columns) == 0:
         raise HTTPException(status_code=400, detail="Uploaded dataset contains no rows or columns.")
 
-    backend = storage_service.resolve_write_backend(is_demo=False)
     safe_name = sanitize_filename(file.filename)
     unique_name = f"{uuid.uuid4().hex[:8]}_{safe_name}"
-    storage_key = f"uploads/{unique_name}"
-    content_type = file.content_type or ("text/csv" if ext == ".csv" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-
-    stored_ref = storage_service.save_bytes(
-        storage_key=storage_key,
-        data=content,
-        backend=backend,
-        content_type=content_type,
+    mime_type = file.content_type or (
+        "text/csv"
+        if ext == ".csv"
+        else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     )
 
     prof = profile_dataframe(df)
@@ -277,9 +265,10 @@ async def save_uploaded_dataset(db: Session, workspace_id: int, file: UploadFile
         workspace_id=workspace_id,
         name=safe_name,
         original_filename=safe_name,
-        file_path=stored_ref,
-        storage_backend=backend,
-        storage_key=storage_key,
+        file_path=f"tidb://{unique_name}",
+        storage_backend="tidb",
+        storage_key=None,
+        mime_type=mime_type,
         file_format=ext.lstrip("."),
         file_size_bytes=len(content),
         row_count=prof["row_count"],
@@ -298,12 +287,13 @@ async def save_uploaded_dataset(db: Session, workspace_id: int, file: UploadFile
         db.flush()
         for col_meta in prof["columns"]:
             db.add(DatasetColumn(dataset_id=dataset.id, **col_meta))
+        storage_service.save_dataset_bytes(db=db, dataset=dataset, raw_bytes=content)
+        dataset.file_path = f"tidb://dataset/{dataset.id}/{unique_name}"
         db.commit()
         db.refresh(dataset)
         return dataset
     except Exception:
         db.rollback()
-        storage_service.delete_object(backend, storage_key, stored_ref)
         raise
 
 

@@ -18,6 +18,7 @@ def run_migrations() -> bool:
         "workspaces",
         "datasets",
         "dataset_columns",
+        "dataset_file_chunks",
         "analysis_sessions",
         "agent_tasks",
         "agent_logs",
@@ -39,6 +40,8 @@ def run_migrations() -> bool:
             conn.execute(text("ALTER TABLE datasets ADD COLUMN storage_backend VARCHAR(20) NOT NULL DEFAULT 'local'"))
         if "storage_key" not in ds_cols:
             conn.execute(text("ALTER TABLE datasets ADD COLUMN storage_key VARCHAR(600) NULL"))
+        if "mime_type" not in ds_cols:
+            conn.execute(text("ALTER TABLE datasets ADD COLUMN mime_type VARCHAR(120) NULL"))
         conn.commit()
 
     return True

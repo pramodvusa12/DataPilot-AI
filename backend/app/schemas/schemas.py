@@ -38,8 +38,9 @@ class DatasetOut(BaseModel):
     name: str
     original_filename: str
     file_format: str
-    storage_backend: str = "local"
+    storage_backend: str = "tidb"
     storage_key: Optional[str] = None
+    mime_type: Optional[str] = None
     file_size_bytes: int
     row_count: int
     column_count: int

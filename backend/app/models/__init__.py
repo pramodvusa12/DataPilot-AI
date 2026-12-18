@@ -2,6 +2,7 @@ from app.models.models import (
     Workspace,
     Dataset,
     DatasetColumn,
+    DatasetFileChunk,
     AnalysisSession,
     AgentTask,
     AgentLog,

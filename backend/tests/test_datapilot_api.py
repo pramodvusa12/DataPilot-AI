@@ -226,108 +226,90 @@ def test_cors_preflight_and_tidb_ssl_url_helper(client):
     assert get_res.headers.get("access-control-allow-origin") == origin
 
 
-def test_storage_persistence_download_missing_file_and_s3_guard(client, monkeypatch):
-    # 1. Upload real CSV and verify storage_backend / storage_key / download
-    csv_bytes = b"product,region,revenue\nCloud Suite,NA-EAST,4800\nAI Copilot,EMEA,2400\n"
+def test_tidb_blob_storage_persistence_and_missing_legacy_file(client, monkeypatch):
+    # 1. Force small chunk size (128 bytes) to verify multi-chunk LONGBLOB assembly in DB
+    from app.config import get_settings
+    from app.database import SessionLocal
+    from app.models.models import Dataset, DatasetFileChunk
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "DB_CHUNK_SIZE_BYTES", 128)
+
+    csv_bytes = (
+        b"product,region,revenue\n"
+        + b"".join(f"Cloud Suite {i},NA-EAST,{1000 + i}\n".encode() for i in range(15))
+    )
     up = client.post(
         "/api/datasets/upload",
         data={"workspace_id": "1"},
-        files={"file": ("persist_check.csv", csv_bytes, "text/csv")},
+        files={"file": ("tidb_persist.csv", csv_bytes, "text/csv")},
     )
     assert up.status_code == 200
     ds = up.json()
-    assert ds["storage_backend"] == "local"
-    assert ds["storage_key"].startswith("uploads/")
+    assert ds["storage_backend"] == "tidb"
+    assert ds["storage_key"] == f"tidb://dataset/{ds['id']}"
+    assert ds["mime_type"] == "text/csv"
 
+    # Verify multiple chunks exist in dataset_file_chunks
+    db = SessionLocal()
+    try:
+        chunks = db.query(DatasetFileChunk).filter(DatasetFileChunk.dataset_id == ds["id"]).all()
+        assert len(chunks) >= 2
+        assert sum(c.chunk_size for c in chunks) == len(csv_bytes)
+    finally:
+        db.close()
+
+    # 2. Verify download returns exact original bytes
     dl = client.get(f"/api/datasets/{ds['id']}/download")
     assert dl.status_code == 200
-    assert b"Cloud Suite" in dl.content
+    assert dl.content == csv_bytes
 
-    # 2. Simulate app restart with a fresh TestClient against the same persisted DB & storage
+    # 3. Simulate backend restart (fresh TestClient) -> preview, cleaning, download still work from DB
     with TestClient(app) as restarted_client:
         prev = restarted_client.get(f"/api/datasets/{ds['id']}/preview")
         assert prev.status_code == 200
-        assert len(prev.json()["rows"]) == 2
+        assert len(prev.json()["rows"]) == 15
 
-    # 3. Simulate missing legacy file on disk: must return clear 404 and NOT delete DB record
-    from app.services.storage_service import storage_service
+        cl = restarted_client.post(
+            "/api/cleaning/apply",
+            json={"dataset_id": ds["id"], "operation": "standardize_columns", "fill_strategy": "auto"},
+        )
+        assert cl.status_code == 200
+        cleaned_id = cl.json()["cleaned_dataset"]["id"]
 
-    local_path = storage_service.resolve_local_path(ds["storage_key"])
-    assert local_path.exists()
-    local_path.unlink()
+        cl_dl = restarted_client.get(f"/api/datasets/{cleaned_id}/download")
+        assert cl_dl.status_code == 200
+        restarted_client.delete(f"/api/datasets/{cleaned_id}")
 
-    missing_prev = client.get(f"/api/datasets/{ds['id']}/preview")
+    # 4. Verify missing legacy local record returns 404 without deleting metadata
+    db = SessionLocal()
+    try:
+        legacy = Dataset(
+            workspace_id=1,
+            name="legacy_missing.csv",
+            original_filename="legacy_missing.csv",
+            file_path="uploads/does_not_exist.csv",
+            storage_backend="local",
+            storage_key="uploads/does_not_exist.csv",
+            file_format="csv",
+            file_size_bytes=100,
+            row_count=2,
+            column_count=2,
+        )
+        db.add(legacy)
+        db.commit()
+        db.refresh(legacy)
+        legacy_id = legacy.id
+    finally:
+        db.close()
+
+    missing_prev = client.get(f"/api/datasets/{legacy_id}/preview")
     assert missing_prev.status_code == 404
     assert "re-upload" in missing_prev.json()["detail"].lower()
 
-    # DB record is preserved
-    meta = client.get(f"/api/datasets/{ds['id']}")
-    assert meta.status_code == 200
+    # Metadata record must still exist
+    assert client.get(f"/api/datasets/{legacy_id}").status_code == 200
+
+    # Clean up test records
+    client.delete(f"/api/datasets/{legacy_id}")
     client.delete(f"/api/datasets/{ds['id']}")
-
-    # 4. Production (RENDER=true) without S3/R2 must return 503 instead of silent ephemeral fallback
-    monkeypatch.setenv("RENDER", "true")
-    monkeypatch.setenv("STORAGE_BACKEND", "auto")
-    prod_blocked = client.post(
-        "/api/datasets/upload",
-        data={"workspace_id": "1"},
-        files={"file": ("prod_test.csv", csv_bytes, "text/csv")},
-    )
-    assert prod_blocked.status_code == 503
-    assert "persistent object storage" in prod_blocked.json()["detail"].lower()
-
-    # 5. Production S3/R2 round-trip with mocked S3 client
-    s3_store = {}
-
-    class MockBody:
-        def __init__(self, b):
-            self._b = b
-
-        def read(self):
-            return self._b
-
-    class MockS3Client:
-        def put_object(self, Bucket, Key, Body, ContentType=None):
-            s3_store[(Bucket, Key)] = Body
-
-        def head_object(self, Bucket, Key):
-            if (Bucket, Key) not in s3_store:
-                raise RuntimeError("NoSuchKey")
-            return {"ContentLength": len(s3_store[(Bucket, Key)])}
-
-        def get_object(self, Bucket, Key):
-            if (Bucket, Key) not in s3_store:
-                raise RuntimeError("NoSuchKey")
-            return {"Body": MockBody(s3_store[(Bucket, Key)])}
-
-        def delete_object(self, Bucket, Key):
-            s3_store.pop((Bucket, Key), None)
-
-    from app.config import get_settings
-
-    settings = get_settings()
-    monkeypatch.setattr(settings, "S3_BUCKET", "datapilot-test-bucket")
-    monkeypatch.setattr(settings, "S3_ACCESS_KEY_ID", "test-key")
-    monkeypatch.setattr(settings, "S3_SECRET_ACCESS_KEY", "test-secret")
-    monkeypatch.setattr(storage_service, "_get_s3_client", lambda: MockS3Client())
-
-    s3_up = client.post(
-        "/api/datasets/upload",
-        data={"workspace_id": "1"},
-        files={"file": ("r2_persist.csv", csv_bytes, "text/csv")},
-    )
-    assert s3_up.status_code == 200
-    s3_ds = s3_up.json()
-    assert s3_ds["storage_backend"] == "s3"
-    assert ("datapilot-test-bucket", s3_ds["storage_key"]) in s3_store
-
-    s3_prev = client.get(f"/api/datasets/{s3_ds['id']}/preview")
-    assert s3_prev.status_code == 200
-    assert len(s3_prev.json()["rows"]) == 2
-
-    s3_dl = client.get(f"/api/datasets/{s3_ds['id']}/download")
-    assert s3_dl.status_code == 200
-    assert b"AI Copilot" in s3_dl.content
-
-    client.delete(f"/api/datasets/{s3_ds['id']}")
-    assert ("datapilot-test-bucket", s3_ds["storage_key"]) not in s3_store
