@@ -39,10 +39,36 @@ export function getApiErrorMessage(
   err,
   fallback = 'An unexpected error occurred.'
 ) {
-  if (err?.response?.data?.detail) {
-    return typeof err.response.data.detail === 'string'
-      ? err.response.data.detail
-      : JSON.stringify(err.response.data.detail);
+  const status = err?.response?.status;
+  const detail = err?.response?.data?.detail;
+  const detailText = detail
+    ? (typeof detail === 'string' ? detail : JSON.stringify(detail))
+    : '';
+
+  if (!err?.response) {
+    return 'Backend unreachable. Please check your network connection or API URL.';
+  }
+
+  if (status === 404) {
+    return detailText && detailText !== 'Not Found'
+      ? `Not found (404): ${detailText}`
+      : 'API endpoint not found (404). Verify the API base URL includes /api.';
+  }
+
+  if (status === 422) {
+    return detailText ? `Invalid request data (422): ${detailText}` : 'Invalid request data (422).';
+  }
+
+  if (status === 503) {
+    return detailText ? `Database unavailable (503): ${detailText}` : 'Database unavailable (503).';
+  }
+
+  if (status >= 500) {
+    return detailText ? `Backend internal error (${status}): ${detailText}` : `Backend internal error (${status}).`;
+  }
+
+  if (detailText) {
+    return detailText;
   }
 
   if (err?.message) {

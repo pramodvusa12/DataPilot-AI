@@ -78,9 +78,17 @@ export default function OverviewPage() {
     <div className="flex flex-col gap-6">
       {error && (
         <AlertBanner
-          type="warning"
+          type="error"
           title="Backend Connection Notice"
-          message={`${error} Make sure the FastAPI server and MySQL are running.`}
+          message={error}
+          onClose={() => setError(null)}
+        />
+      )}
+      {!error && systemStatus.backendConnected && !systemStatus.databaseConnected && (
+        <AlertBanner
+          type="warning"
+          title="Database Unavailable"
+          message="Backend API is online, but the TiDB / MySQL database connection is currently unavailable."
         />
       )}
 
